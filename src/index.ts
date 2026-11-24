@@ -133,7 +133,22 @@ function warnUnknownKeys(block: unknown, blockName: string, knownKeys: readonly 
 const PI_MEMORY_KNOWN_KEYS = ["localPath", "lessonInjection", "consolidationModel", "consolidation", "perTurnInjection", "injectionMode", "embedding"] as const;
 const PI_TOTAL_RECALL_KNOWN_KEYS = ["localPath"] as const;
 
+/**
+ * Env override for hosts that run several accounts from one OS user.
+ *
+ * `{cwd}/.pi/settings.json` cannot express "whose memory is this" when two
+ * accounts share a repository: the file records one path for everyone who
+ * works in that directory. A wrapper that spawns one pi per account (pi-web-ui)
+ * knows the account, so it sets this instead and gets real per-account storage.
+ * Value is a directory, exactly like `"pi-memory".localPath`.
+ */
+export const MEMORY_DIR_ENV = "PI_MEMORY_LOCAL_PATH";
+
 export function resolveDbPath(cwd: string): string {
+  // Host-provided per-account directory wins over anything on disk.
+  const envDir = process.env[MEMORY_DIR_ENV]?.trim();
+  if (envDir) return resolve(cwd, envDir, "memory.db");
+
   // Try reading the local project settings for an explicit localPath override
   try {
     const localSettingsPath = join(cwd, ".pi", "settings.json");

@@ -1213,7 +1213,10 @@ function warnUnknownKeys(block, blockName, knownKeys) {
 }
 var PI_MEMORY_KNOWN_KEYS = ["localPath", "lessonInjection", "consolidationModel", "consolidation", "perTurnInjection", "injectionMode", "embedding"];
 var PI_TOTAL_RECALL_KNOWN_KEYS = ["localPath"];
+var MEMORY_DIR_ENV = "PI_MEMORY_LOCAL_PATH";
 function resolveDbPath(cwd) {
+  const envDir = process.env[MEMORY_DIR_ENV]?.trim();
+  if (envDir) return resolve(cwd, envDir, "memory.db");
   try {
     const localSettingsPath = join(cwd, ".pi", "settings.json");
     const raw = readFileSync(localSettingsPath, "utf-8");
@@ -1800,6 +1803,7 @@ function extractText(content) {
 }
 export {
   DEFAULT_CONSOLIDATION_MODEL,
+  MEMORY_DIR_ENV,
   MemoryStore,
   buildContextBlock,
   index_default as default,

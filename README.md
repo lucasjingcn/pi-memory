@@ -141,6 +141,18 @@ Set this in `~/.pi/agent/settings.json` for a user-wide default, or in `{project
 
 Set `"consolidation": false` to skip automatic session-end extraction entirely (for example on metered providers); `memory_remember` and the manual `/memory-consolidate` command keep working.
 
+**Where the database lives** — resolution order:
+
+1. `PI_MEMORY_LOCAL_PATH` environment variable (directory; highest priority)
+2. `"pi-memory".localPath` in `{cwd}/.pi/settings.json`
+3. `"pi-total-recall".localPath` cascade → `{dir}/memory/memory.db`
+4. Default `~/.pi/memory/memory.db`
+
+The env override exists for hosts that run several accounts under one OS user
+(pi-web-ui): `{cwd}/.pi/settings.json` can only name one library per directory,
+so two accounts sharing a repository would otherwise share memory. Set
+`PI_MEMORY_LOCAL_PATH` per spawned process to give each account its own store.
+
 ## Semantic search
 
 Off by default. `memory_search` uses FTS5 BM25 keyword matching, which needs no
