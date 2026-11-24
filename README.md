@@ -77,6 +77,12 @@ At session end, if there were ≥3 user messages, the extension sends the conver
 
 Only facts with confidence ≥ 0.8 are stored. Lessons are deduplicated using exact match and Jaccard similarity (≥ 0.7 threshold).
 
+### Account-scoped project learning
+
+A multi-account host can opt an account in by writing a single project slug to `auto-learn-project` beside its `memory.db` (with `PI_MEMORY_LOCAL_PATH` set). This enables consolidation in that project after three completed turns or a completed turn with five tool results. Each run uses the active session model for one additional request and can save project facts, lessons, and one verified workflow. Existing generated skills can be updated and are discovered when starting or reloading a project session.
+
+Generated skills live in `skills/<project>/<name>/SKILL.md` beside the account database. Each account keeps its own generated skills. Changes to shared repository skills still follow that repository's delivery process.
+
 ### Injection
 
 By default (since 1.5.0), memory is retrieved **per turn** against the current prompt and injected through pi's `context` hook (`injectionMode: "context-hook"`):

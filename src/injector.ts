@@ -8,6 +8,8 @@
  */
 import type { MemoryStore, SemanticEntry, LessonEntry } from "./store.js";
 import os from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 
 const MAX_CONTEXT_CHARS = 8000;
 const SEARCH_LIMIT = 15;
@@ -381,7 +383,26 @@ function keyDomainPrefix(key: string): string | null {
 }
 
 export function projectSlug(cwd: string): string {
+  // A linked worktree belongs to the repository that owns its Git metadata.
+  for (let dir = resolve(cwd); dirname(dir) !== dir; dir = dirname(dir)) {
+    const git = join(dir, ".git");
+    try {
+      if (statSync(git).isDirectory()) return basename(dir).toLowerCase();
+      const pointer = readFileSync(git, "utf8").trim();
+      if (!pointer.startsWith("gitdir: ")) break;
+      const metadata = resolve(dir, pointer.slice(8));
+      const common = resolve(metadata, readFileSync(join(metadata, "commondir"), "utf8").trim());
+      if (basename(common) === ".git") return basename(dirname(common)).toLowerCase();
+      break;
+    } catch {
+      // No readable Git checkout at this level.
+    }
+  }
   const parts = cwd.split("/").filter(Boolean);
+  const worktrees = parts.lastIndexOf("pi-worktrees");
+  if (worktrees >= 0 && parts[worktrees + 2]?.startsWith("sess-")) {
+    return parts[worktrees + 1].toLowerCase();
+  }
   const skip = new Set(["workplace", "local", "home", "src", "scratch", os.userInfo().username]);
   for (const p of parts.reverse()) {
     if (!skip.has(p.toLowerCase()) && p.length > 1) return p.toLowerCase();

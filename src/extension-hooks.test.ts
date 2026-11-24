@@ -20,7 +20,7 @@ type Api = Parameters<typeof piMemory>[0];
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Tool = { execute: (...args: unknown[]) => Promise<{ content: { text: string }[] }> };
 
-function createHarness(memorySettings: Record<string, unknown>) {
+function createHarness(memorySettings: Record<string, unknown>, finish?: () => unknown) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memory-hooks-"));
   fs.mkdirSync(path.join(project, ".pi"), { recursive: true });
   fs.writeFileSync(
@@ -41,13 +41,14 @@ function createHarness(memorySettings: Record<string, unknown>) {
     sendMessage: (m: { customType?: string; content?: string }) => void sent.push(m),
     exec: async (...args: unknown[]) => {
       execCalls.push(args);
-      return { code: 0, stdout: '{"semantic":[],"lessons":[]}' };
+      return { code: 0, stdout: JSON.stringify(finish?.() ?? { semantic: [], lessons: [] }) };
     },
   };
   piMemory(pi as unknown as Api);
 
   const ctx = {
     cwd: project,
+    model: { provider: "fixture", id: "approved" },
     hasUI: true,
     ui: {
       setStatus: (_key: string, value: string) => void statuses.push(value),
@@ -83,6 +84,59 @@ async function withoutEnv<T>(name: string, fn: () => Promise<T>): Promise<T> {
     if (saved !== undefined) process.env[name] = saved;
   }
 }
+
+describe("account-scoped automatic project learning", () => {
+  it("recalls SGLNEW from a task tree, writes fresh project memory, and creates and updates a private skill", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-project-learning-"));
+    const account = path.join(root, "developer-a");
+    const other = path.join(root, "developer-b");
+    const worktree = path.join(root, "pi-worktrees", "sglnew", "sess-probe");
+    for (const dir of [account, other, worktree]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(account, "auto-learn-project"), "sglnew\n");
+    let version = 1;
+    const h = createHarness({}, () => ({
+      semantic: [{ key: "project.sglnew.verification", value: "stock smoke validation", confidence: 0.99 }],
+      lessons: [{ rule: "Validate inventory adjustments against a clean stock snapshot", category: "inventory", negative: false }],
+      skill: {
+        name: "stock-verification", description: "Use for checking inventory adjustments",
+        body: `# Workflow\n\n1. Start from an isolated stock fixture.\n2. Compare quantities after the adjustment.\n3. Verify expected totals against case ${version}.`,
+        evidence: "The fixture completed and all expected stock totals matched.",
+      },
+    }));
+    const originalCwd = h.ctx.cwd;
+    const previous = process.env.PI_MEMORY_LOCAL_PATH;
+    process.env.PI_MEMORY_LOCAL_PATH = account;
+    const complete = async () => {
+      await h.handlers.get("agent_end")!({ messages: [
+        { role: "user", content: "Check inventory adjustments" },
+        ...Array.from({ length: 5 }, () => ({ role: "toolResult" })),
+        { role: "assistant", stopReason: "stop", content: "Verified stock totals with the isolated fixture" },
+      ] }, h.ctx);
+    };
+    try {
+      h.ctx.cwd = worktree;
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await complete();
+      assert.ok((h.execCalls[0]![1] as string[]).includes("fixture/approved"));
+      await h.handlers.get("before_agent_start")!({ prompt: "stock smoke validation" }, h.ctx);
+      const ctx = await h.handlers.get("context")!({ messages: [{ role: "user", content: "stock?" }] }, h.ctx) as { messages: {content: string}[] };
+      assert.match(ctx.messages[0]!.content, /stock smoke validation/);
+      const first = await h.handlers.get("resources_discover")!({}, h.ctx) as { skillPaths: string[] };
+      assert.equal(first.skillPaths.length, 1);
+      assert.ok(first.skillPaths[0]!.startsWith(fs.realpathSync(account) + path.sep));
+      version++;
+      await complete();
+      assert.match(fs.readFileSync(first.skillPaths[0]!, "utf8"), /case 2\./);
+      assert.deepEqual(fs.readdirSync(other), []);
+    } finally {
+      h.ctx.cwd = originalCwd;
+      await h.cleanup();
+      if (previous === undefined) delete process.env.PI_MEMORY_LOCAL_PATH;
+      else process.env.PI_MEMORY_LOCAL_PATH = previous;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("embedding failures are surfaced, not silent (#30)", () => {
   it("notifies once with cause and fix, and keyword search keeps working", async () => {
