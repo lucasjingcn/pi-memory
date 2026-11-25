@@ -80,13 +80,19 @@ If nothing worth extracting, return: { "semantic": [], "lessons": [] }`;
 
 // ─── Consolidation ───────────────────────────────────────────────────
 
+export interface SkillContext {
+  project: string;
+  existing: Array<{ name: string; description: string; body: string }>;
+}
+
 /**
  * Build the consolidation prompt for an LLM call.
  */
 export function buildConsolidationPrompt(
   input: ConsolidationInput,
   currentFacts?: { key: string; value: string }[],
-  currentLessons?: { rule: string; category: string }[]
+  currentLessons?: { rule: string; category: string }[],
+  skill?: SkillContext
 ): string {
   const messages: string[] = [];
 
@@ -127,7 +133,15 @@ export function buildConsolidationPrompt(
     if (assistantMsg) messages.push(`Assistant: ${truncate(assistantMsg, 500)}`);
   }
 
-  return `${CONSOLIDATION_PROMPT}
+  const skillSection = skill
+    ? `
+
+## Project skill (this session runs in the "${skill.project}" repository)
+In addition to the memory above, you may capture ONE tested, reusable multi-step workflow as a skill. Add a "skill" key to the same JSON object: null, or {"name":"lowercase-slug","description":"when to use it","body":"# Workflow\\n\\nSteps and verification","evidence":"what reliable evidence in the conversation shows that this works"}. Only propose a skill for a workflow that was actually run and verified; never for plans or one-off tasks. When improving an existing workflow use its exact name and preserve useful steps. Skip unchanged skills. Never propose destructive or production actions without the project's current approval requirements.
+Existing project skills: ${JSON.stringify(skill.existing)}`
+    : "";
+
+  return `${CONSOLIDATION_PROMPT}${skillSection}
 
 ${memorySection}${input.cwd ? `Working directory: ${input.cwd}\n` : ""}
 ## Conversation

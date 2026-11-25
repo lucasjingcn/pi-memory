@@ -772,7 +772,7 @@ function keyDomainPrefix(key) {
   const parts = key.split(".");
   return parts.length >= 3 ? parts.slice(0, 2).join(".") : null;
 }
-function projectSlug(cwd) {
+function gitProjectSlug(cwd) {
   for (let dir = resolve(cwd); dirname3(dir) !== dir; dir = dirname3(dir)) {
     const git = join2(dir, ".git");
     try {
@@ -786,6 +786,11 @@ function projectSlug(cwd) {
     } catch {
     }
   }
+  return "";
+}
+function projectSlug(cwd) {
+  const repo = gitProjectSlug(cwd);
+  if (repo) return repo;
   const parts = cwd.split("/").filter(Boolean);
   const worktrees = parts.lastIndexOf("pi-worktrees");
   if (worktrees >= 0 && parts[worktrees + 2]?.startsWith("sess-")) {
@@ -1205,7 +1210,7 @@ Respond with ONLY valid JSON matching this schema:
 }
 
 If nothing worth extracting, return: { "semantic": [], "lessons": [] }`;
-function buildConsolidationPrompt(input, currentFacts, currentLessons) {
+function buildConsolidationPrompt(input, currentFacts, currentLessons, skill) {
   const messages = [];
   let memorySection = "";
   if (currentFacts && currentFacts.length > 0 || currentLessons && currentLessons.length > 0) {
@@ -1246,7 +1251,12 @@ function buildConsolidationPrompt(input, currentFacts, currentLessons) {
     const assistantMsg = input.assistantMessages[i];
     if (assistantMsg) messages.push(`Assistant: ${truncate2(assistantMsg, 500)}`);
   }
-  return `${CONSOLIDATION_PROMPT}
+  const skillSection = skill ? `
+
+## Project skill (this session runs in the "${skill.project}" repository)
+In addition to the memory above, you may capture ONE tested, reusable multi-step workflow as a skill. Add a "skill" key to the same JSON object: null, or {"name":"lowercase-slug","description":"when to use it","body":"# Workflow\\n\\nSteps and verification","evidence":"what reliable evidence in the conversation shows that this works"}. Only propose a skill for a workflow that was actually run and verified; never for plans or one-off tasks. When improving an existing workflow use its exact name and preserve useful steps. Skip unchanged skills. Never propose destructive or production actions without the project's current approval requirements.
+Existing project skills: ${JSON.stringify(skill.existing)}` : "";
+  return `${CONSOLIDATION_PROMPT}${skillSection}
 
 ${memorySection}${input.cwd ? `Working directory: ${input.cwd}
 ` : ""}
@@ -1565,8 +1575,13 @@ function index_default(pi) {
   }
   let pendingContextBlock = null;
   let learningProject = "";
-  let scopedLearning = false;
   let completedProjectTurns = 0;
+  let currentProject = "";
+  function skillProjectFor(cwd) {
+    if (!process.env[MEMORY_DIR_ENV]?.trim()) return "";
+    const slug = gitProjectSlug(cwd);
+    return /^[a-z][a-z0-9-]{0,63}$/.test(slug) ? slug : "";
+  }
   let sessionModel = "";
   let configuredConsolidationUsable = false;
   function modelRef(model) {
@@ -1607,7 +1622,6 @@ function index_default(pi) {
       if (!info.isFile() || info.size > 120) return "";
       const configured = readFileSync3(marker, "utf8").trim();
       if (!/^[a-z][a-z0-9-]{0,63}$/.test(configured)) return "";
-      scopedLearning = true;
       const slug = projectSlug(cwd);
       return configured === slug ? slug : "";
     } catch {
@@ -1623,8 +1637,8 @@ function index_default(pi) {
       injectorConfig = readSettingsConfig(sessionCwd);
       sessionModel = modelRef(ctx.model);
       configuredConsolidationUsable = injectorConfig.consolidationModel ? modelIsUsable(ctx, injectorConfig.consolidationModel) : false;
-      scopedLearning = false;
       learningProject = optedInProject(sessionCwd);
+      currentProject = skillProjectFor(sessionCwd);
       completedProjectTurns = 0;
       store = await MemoryStore.open(resolvedDbPath);
       embedder = null;
@@ -1726,8 +1740,9 @@ ${text}` };
     return { messages: [...msgs.slice(0, idx), recallMessage, ...msgs.slice(idx)] };
   });
   pi.on("resources_discover", () => {
-    if (!learningProject) return;
-    return { skillPaths: listProjectSkills(resolvedDbPath, learningProject).map((s) => s.path) };
+    const project = learningProject || currentProject;
+    if (!project) return;
+    return { skillPaths: listProjectSkills(resolvedDbPath, project).map((s) => s.path) };
   });
   pi.on("model_select", (event) => {
     sessionModel = modelRef(event.model) || sessionModel;
@@ -1760,7 +1775,6 @@ ${text}` };
       }
       return;
     }
-    if (scopedLearning) return;
     for (const msg of event.messages) {
       if (msg.role === "user" && "content" in msg) {
         const text = extractText(msg.content);
@@ -1779,7 +1793,7 @@ ${text}` };
   });
   pi.on("session_before_switch", async (_event, ctx) => {
     if (!store) return;
-    if (!scopedLearning && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
+    if (!learningProject && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
       ctx.ui.setStatus("pi-memory", "\u{1F9E0} Consolidating memory...");
       try {
         await consolidateSession();
@@ -1797,10 +1811,10 @@ ${text}` };
   pi.on("session_shutdown", async () => {
     if (!store) return;
     try {
-      if (cachedCtx && !scopedLearning && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
+      if (cachedCtx && !learningProject && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
         cachedCtx.ui.setStatus("pi-memory", "\u{1F9E0} Consolidating memory...");
       }
-      if (!scopedLearning && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
+      if (!learningProject && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
         try {
           await consolidateSession();
         } catch {
@@ -1833,7 +1847,16 @@ ${text}` };
       userMessages: input.userMessages.map((text) => sensitive.test(text) ? "[redacted]" : text),
       assistantMessages: input.assistantMessages.map((text) => sensitive.test(text) ? "[redacted]" : text)
     } : input;
-    let prompt = buildConsolidationPrompt(cleanInput, currentFacts, currentLessons);
+    const skillProject = project || currentProject;
+    const skillContext = !project && skillProject ? {
+      project: skillProject,
+      existing: listProjectSkills(resolvedDbPath, skillProject).map(({ name, description, body }) => ({
+        name,
+        description,
+        body: body.slice(0, 700)
+      }))
+    } : void 0;
+    let prompt = buildConsolidationPrompt(cleanInput, currentFacts, currentLessons, skillContext);
     if (project) {
       const existing = listProjectSkills(resolvedDbPath, project).map(({ name, description, body }) => ({
         name,
@@ -1882,11 +1905,13 @@ ${prompt}`;
         if (applied.semantic + applied.lessons > 0) {
           console.error(`pi-memory: consolidated ${applied.semantic} facts, ${applied.lessons} lessons`);
         }
-        if (project) {
+        if (skillProject) {
           const json = result.stdout.trim().match(/\{[\s\S]*\}/)?.[0];
           const skill = json ? JSON.parse(json).skill : void 0;
-          const appliedSkill = sensitive.test(JSON.stringify(skill) ?? "") ? void 0 : applyProjectSkill(resolvedDbPath, project, skill);
-          if (appliedSkill) console.error(`pi-memory: project skill ${appliedSkill.action}: ${appliedSkill.name}`);
+          const appliedSkill = sensitive.test(JSON.stringify(skill) ?? "") ? void 0 : applyProjectSkill(resolvedDbPath, skillProject, skill);
+          if (appliedSkill) {
+            console.error(`pi-memory: project skill ${appliedSkill.action}: ${appliedSkill.name} (${skillProject})`);
+          }
         }
       } else {
         const detail = (result.stderr ?? "").trim().split("\n")[0]?.slice(0, 200) ?? "";

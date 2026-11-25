@@ -382,7 +382,12 @@ function keyDomainPrefix(key: string): string | null {
   return parts.length >= 3 ? parts.slice(0, 2).join(".") : null;
 }
 
-export function projectSlug(cwd: string): string {
+/**
+ * Project slug from a real Git checkout, or "" when the directory is not in
+ * one. Unlike {@link projectSlug} this never falls back to a path segment:
+ * generating skills for an arbitrary scratch directory would be noise.
+ */
+export function gitProjectSlug(cwd: string): string {
   // A linked worktree belongs to the repository that owns its Git metadata.
   for (let dir = resolve(cwd); dirname(dir) !== dir; dir = dirname(dir)) {
     const git = join(dir, ".git");
@@ -398,6 +403,12 @@ export function projectSlug(cwd: string): string {
       // No readable Git checkout at this level.
     }
   }
+  return "";
+}
+
+export function projectSlug(cwd: string): string {
+  const repo = gitProjectSlug(cwd);
+  if (repo) return repo;
   const parts = cwd.split("/").filter(Boolean);
   const worktrees = parts.lastIndexOf("pi-worktrees");
   if (worktrees >= 0 && parts[worktrees + 2]?.startsWith("sess-")) {

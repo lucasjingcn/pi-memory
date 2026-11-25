@@ -25,7 +25,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { applyProjectSkill, listProjectSkills } from "./project-skills.js";
 import { fileURLToPath } from "node:url";
 import { MemoryStore, type SemanticEntry } from "./store.js";
-import { buildContextBlock, projectSlug, type InjectorConfig } from "./injector.js";
+import { buildContextBlock, projectSlug, gitProjectSlug, type InjectorConfig } from "./injector.js";
 import {
   createEmbedder,
   diagnoseEmbedderError,
@@ -449,8 +449,19 @@ export default function (pi: ExtensionAPI) {
   // never persisted to session history or the consolidation queue.
   let pendingContextBlock: string | null = null;
   let learningProject = "";
-  let scopedLearning = false;
   let completedProjectTurns = 0;
+
+  // Project this session may capture a skill for. Account-scoped stores
+  // (pi-web-ui sets PI_MEMORY_LOCAL_PATH per account) are opted in by default;
+  // a shared store (terminal pi) stays opt-in through the marker file. Only a
+  // real Git checkout qualifies, so scratch directories do not grow skills.
+  let currentProject = "";
+
+  function skillProjectFor(cwd: string): string {
+    if (!process.env[MEMORY_DIR_ENV]?.trim()) return "";
+    const slug = gitProjectSlug(cwd);
+    return /^[a-z][a-z0-9-]{0,63}$/.test(slug) ? slug : "";
+  }
 
   // The model this session is actually talking to. Multi-account hosts render
   // one settings file for every account, so the operator's cheap consolidation
@@ -507,7 +518,6 @@ export default function (pi: ExtensionAPI) {
       if (!info.isFile() || info.size > 120) return "";
       const configured = readFileSync(marker, "utf8").trim();
       if (!/^[a-z][a-z0-9-]{0,63}$/.test(configured)) return "";
-      scopedLearning = true;
       const slug = projectSlug(cwd);
       return configured === slug ? slug : "";
     } catch {
@@ -530,8 +540,8 @@ export default function (pi: ExtensionAPI) {
       configuredConsolidationUsable = injectorConfig.consolidationModel
         ? modelIsUsable(ctx, injectorConfig.consolidationModel)
         : false;
-      scopedLearning = false;
       learningProject = optedInProject(sessionCwd);
+      currentProject = skillProjectFor(sessionCwd);
       completedProjectTurns = 0;
 
       store = await MemoryStore.open(resolvedDbPath);
@@ -710,8 +720,9 @@ export default function (pi: ExtensionAPI) {
 
 
   pi.on("resources_discover", () => {
-    if (!learningProject) return;
-    return { skillPaths: listProjectSkills(resolvedDbPath, learningProject).map(s => s.path) };
+    const project = learningProject || currentProject;
+    if (!project) return;
+    return { skillPaths: listProjectSkills(resolvedDbPath, project).map(s => s.path) };
   });
 
   pi.on("model_select", (event) => {
@@ -747,7 +758,6 @@ export default function (pi: ExtensionAPI) {
       }
       return;
     }
-    if (scopedLearning) return;
     // Collect messages for consolidation at shutdown
     for (const msg of event.messages) {
       if (msg.role === "user" && "content" in msg) {
@@ -770,7 +780,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_before_switch", async (_event, ctx) => {
     if (!store) return;
 
-    if (!scopedLearning && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
+    if (!learningProject && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
       ctx.ui.setStatus("pi-memory", "🧠 Consolidating memory...");
       try {
         await consolidateSession();
@@ -794,12 +804,12 @@ export default function (pi: ExtensionAPI) {
 
     try {
       // Immediate visual feedback — user sees this as soon as C-c C-c fires
-      if (cachedCtx && !scopedLearning && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
+      if (cachedCtx && !learningProject && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
         cachedCtx.ui.setStatus("pi-memory", "🧠 Consolidating memory...");
       }
 
       // Consolidate if we have enough conversation and automatic consolidation is on
-      if (!scopedLearning && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
+      if (!learningProject && pendingUserMessages.length >= 3 && injectorConfig.consolidation !== false) {
         try {
           await consolidateSession();
         } catch {
@@ -835,7 +845,19 @@ export default function (pi: ExtensionAPI) {
       userMessages: input.userMessages.map(text => sensitive.test(text) ? "[redacted]" : text),
       assistantMessages: input.assistantMessages.map(text => sensitive.test(text) ? "[redacted]" : text),
     } : input;
-    let prompt = buildConsolidationPrompt(cleanInput, currentFacts, currentLessons);
+    // Project learning has its own prompt (and skill section). Plain account
+    // consolidation is also the skill path for pi-web-ui accounts, which have
+    // no marker: capture one optional skill for the current Git project.
+    const skillProject = project || currentProject;
+    const skillContext = !project && skillProject
+      ? {
+          project: skillProject,
+          existing: listProjectSkills(resolvedDbPath, skillProject).map(({ name, description, body }) => ({
+            name, description, body: body.slice(0, 700),
+          })),
+        }
+      : undefined;
+    let prompt = buildConsolidationPrompt(cleanInput, currentFacts, currentLessons, skillContext);
     if (project) {
       const existing = listProjectSkills(resolvedDbPath, project).map(({ name, description, body }) => ({
         name, description, body: body.slice(0, 700),
@@ -887,13 +909,15 @@ export default function (pi: ExtensionAPI) {
         if (applied.semantic + applied.lessons > 0) {
           console.error(`pi-memory: consolidated ${applied.semantic} facts, ${applied.lessons} lessons`);
         }
-        if (project) {
+        if (skillProject) {
           const json = result.stdout.trim().match(/\{[\s\S]*\}/)?.[0];
           const skill = json ? JSON.parse(json).skill : undefined;
           const appliedSkill = sensitive.test(JSON.stringify(skill) ?? "")
             ? undefined
-            : applyProjectSkill(resolvedDbPath, project, skill);
-          if (appliedSkill) console.error(`pi-memory: project skill ${appliedSkill.action}: ${appliedSkill.name}`);
+            : applyProjectSkill(resolvedDbPath, skillProject, skill);
+          if (appliedSkill) {
+            console.error(`pi-memory: project skill ${appliedSkill.action}: ${appliedSkill.name} (${skillProject})`);
+          }
         }
       } else {
         const detail = (result.stderr ?? "").trim().split("\n")[0]?.slice(0, 200) ?? "";

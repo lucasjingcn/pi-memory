@@ -4,6 +4,23 @@ All notable changes to `@samfp/pi-memory`. Versions follow [semver](https://semv
 
 ## [Unreleased]
 
+### Added
+
+- **Account-scoped stores capture project skills without a marker.** Every
+  account that sets `PI_MEMORY_LOCAL_PATH` (pi-web-ui does this for all
+  accounts) now gets one optional skill per session-end consolidation for the
+  session's Git repository. The skill is only proposed for a tested, reusable
+  multi-step workflow; an existing skill with the same name or description is
+  updated in place and its `pi-memory-version` increments. A shared store such
+  as terminal pi still requires `auto-learn-project`.
+
+### Changed
+
+- A marker no longer suppresses ordinary consolidation outside its project.
+  Previously an account with `auto-learn-project` learned nothing in every
+  other repository; now the marker only switches on continuous project
+  learning for its own project, and other sessions consolidate as usual.
+
 ### Fixed
 
 - **Session-end consolidation works on accounts without the configured provider.**

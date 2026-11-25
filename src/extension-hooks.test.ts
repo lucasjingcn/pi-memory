@@ -177,6 +177,108 @@ describe("account-scoped automatic project learning", () => {
   });
 });
 
+describe("automatic project skills for account-scoped stores", () => {
+  it("creates and then upgrades a skill for the session's Git repository without a marker", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memory-skill-"));
+    const repo = path.join(root, "sample-repo");
+    const account = path.join(root, "account");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    fs.mkdirSync(account, { recursive: true });
+    let version = 1;
+    const h = createHarness({}, () => ({
+      semantic: [{ key: "project.sample-repo.verify", value: "check with make test", confidence: 0.9 }],
+      lessons: [{ rule: "Run the fixture before claiming success", category: "testing", negative: false }],
+      skill: {
+        name: "fixture-check",
+        description: "Use when verifying the fixture workflow",
+        body: `# Workflow\n\n1. Build the fixture.\n2. Run it.\n3. Version ${version}.`,
+        evidence: "The fixture ran and produced the expected output.",
+      },
+    }));
+    const previous = process.env.PI_MEMORY_LOCAL_PATH;
+    process.env.PI_MEMORY_LOCAL_PATH = account;
+    const originalCwd = h.ctx.cwd;
+    const complete = () =>
+      h.handlers.get("agent_end")!(
+        {
+          messages: ["verify the fixture", "did it pass", "remember this workflow"].flatMap((q) => [
+            { role: "user", content: q },
+            { role: "assistant", content: "built and ran it" },
+          ]),
+        },
+        h.ctx,
+      );
+    try {
+      h.ctx.cwd = repo;
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await complete();
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+
+      const prompt = (h.execCalls[0]![1] as string[]).join("\n");
+      assert.match(prompt, /Project skill/);
+      assert.match(prompt, /sample-repo/);
+
+      const first = (await h.handlers.get("resources_discover")!({}, h.ctx)) as { skillPaths: string[] };
+      assert.equal(first.skillPaths.length, 1);
+      const skillPath = first.skillPaths[0]!;
+      assert.ok(skillPath.endsWith(path.join("sample-repo", "fixture-check", "SKILL.md")));
+      assert.match(fs.readFileSync(skillPath, "utf8"), /Version 1\./);
+
+      version = 2;
+      await complete();
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      const secondPrompt = (h.execCalls[1]![1] as string[]).join("\n");
+      assert.match(secondPrompt, /fixture-check/, "upgrade prompt must list the existing skill");
+      assert.match(fs.readFileSync(skillPath, "utf8"), /Version 2\./);
+      assert.match(fs.readFileSync(skillPath, "utf8"), /pi-memory-version: "2"/);
+    } finally {
+      h.ctx.cwd = originalCwd;
+      if (previous === undefined) delete process.env.PI_MEMORY_LOCAL_PATH;
+      else process.env.PI_MEMORY_LOCAL_PATH = previous;
+      await h.cleanup();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not capture skills outside a Git checkout", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memory-nogit-"));
+    const account = path.join(root, "account");
+    fs.mkdirSync(account, { recursive: true });
+    const h = createHarness({}, () => ({
+      semantic: [],
+      lessons: [],
+      skill: {
+        name: "should-not-exist",
+        description: "Use when the directory is not a repository",
+        body: "# Workflow\n\n1. This should never be written because there is no Git repository.",
+        evidence: "No repository was present in the working directory at all.",
+      },
+    }));
+    const previous = process.env.PI_MEMORY_LOCAL_PATH;
+    process.env.PI_MEMORY_LOCAL_PATH = account;
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(
+        {
+          messages: ["one", "two", "three"].flatMap((q) => [
+            { role: "user", content: q },
+            { role: "assistant", content: "ok" },
+          ]),
+        },
+        h.ctx,
+      );
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.ok(!(h.execCalls[0]![1] as string[]).join("\n").includes("Project skill"));
+      assert.deepEqual(fs.readdirSync(account).filter((name) => name === "skills"), []);
+    } finally {
+      if (previous === undefined) delete process.env.PI_MEMORY_LOCAL_PATH;
+      else process.env.PI_MEMORY_LOCAL_PATH = previous;
+      await h.cleanup();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("embedding failures are surfaced, not silent (#30)", () => {
   it("notifies once with cause and fix, and keyword search keeps working", async () => {
     await withoutEnv("OPENAI_API_KEY", async () => {

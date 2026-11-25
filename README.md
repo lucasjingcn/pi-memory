@@ -83,6 +83,12 @@ A multi-account host can opt an account in by writing a single project slug to `
 
 Generated skills live in `skills/<project>/<name>/SKILL.md` beside the account database. Each account keeps its own generated skills. Changes to shared repository skills still follow that repository's delivery process.
 
+### Automatic project skills (no marker required)
+
+An account-scoped store (`PI_MEMORY_LOCAL_PATH` is set — pi-web-ui does this for every account) captures at most one skill per ordinary session-end consolidation for the session's Git repository. No `auto-learn-project` marker is needed: creating an account is enough. The model is only asked for a tested, reusable multi-step workflow; an existing skill with the same name or description is updated in place and its `pi-memory-version` increments. The skill becomes available at the next session start or `/reload`.
+
+A shared store (no `PI_MEMORY_LOCAL_PATH`, such as terminal pi) stays opt-in through the marker. The marker adds continuous project learning every three completed turns; sessions that run outside the marked project still get the ordinary session-end consolidation instead of being skipped.
+
 ### Injection
 
 By default (since 1.5.0), memory is retrieved **per turn** against the current prompt and injected through pi's `context` hook (`injectionMode: "context-hook"`):
