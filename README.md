@@ -143,7 +143,9 @@ The result is capped at 15 most relevant lessons instead of all of them.
 }
 ```
 
-Set this in `~/.pi/agent/settings.json` for a user-wide default, or in `{project}/.pi/settings.json` (either under `memory` or `pi-memory`) to override per project. Examples: `openai/gpt-4.1-mini`, `ollama/qwen3:8b`, `anthropic/claude-haiku-4-5-20251001`. If the model string is invalid the consolidation sub-process fails silently and the session's memory is simply not consolidated — no data is lost from previous sessions.
+Set this in `~/.pi/agent/settings.json` for a user-wide default, or in `{project}/.pi/settings.json` (either under `memory` or `pi-memory`) to override per project. Examples: `openai/gpt-4.1-mini`, `ollama/qwen3:8b`, `anthropic/claude-haiku-4-5-20251001`.
+
+Multi-account hosts (such as pi-web-ui) render one settings file for every account, so the configured model may not be callable by an account that has no credentials for that provider. Before consolidating, pi-memory asks the session's model registry whether the configured model is available; when it is not, consolidation falls back to the model the session is already using. A failed consolidation run is now logged (`pi-memory: consolidation runner exited with code N`) instead of failing silently; the session's memory is simply not consolidated, and nothing already stored is lost.
 
 Set `"consolidation": false` to skip automatic session-end extraction entirely (for example on metered providers); `memory_remember` and the manual `/memory-consolidate` command keep working.
 

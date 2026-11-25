@@ -2,6 +2,21 @@
 
 All notable changes to `@samfp/pi-memory`. Versions follow [semver](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Session-end consolidation works on accounts without the configured provider.**
+  pi-memory now checks whether the configured `memory.consolidationModel` is
+  callable by the current account (through the session model registry). When it
+  is not — the common case for sub-accounts on multi-account hosts such as
+  pi-web-ui, which render one settings file for every account — consolidation
+  falls back to the model the session is already using instead of dying on a
+  missing API key.
+- A consolidation sub-process that exits non-zero is now logged with its first
+  stderr line (`pi-memory: consolidation runner exited with code N: ...`)
+  rather than being swallowed.
+
 ## [1.6.0] - 2026-09-24
 
 First npm release since 1.5.0. The 1.5.0 tarball on npm was built before the

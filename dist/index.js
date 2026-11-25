@@ -1567,6 +1567,38 @@ function index_default(pi) {
   let learningProject = "";
   let scopedLearning = false;
   let completedProjectTurns = 0;
+  let sessionModel = "";
+  let configuredConsolidationUsable = false;
+  function modelRef(model) {
+    const m = model;
+    if (typeof m?.provider !== "string" || typeof m.id !== "string") return "";
+    if (m.provider === "unknown" || m.id === "unknown") return "";
+    return `${m.provider}/${m.id}`;
+  }
+  function modelIsUsable(ctx, reference) {
+    const slash = reference.indexOf("/");
+    if (slash <= 0 || slash === reference.length - 1) return false;
+    const registry = ctx?.modelRegistry;
+    if (!registry?.find) return false;
+    try {
+      const model = registry.find(reference.slice(0, slash), reference.slice(slash + 1));
+      if (!model) return false;
+      return registry.hasConfiguredAuth ? registry.hasConfiguredAuth(model) : true;
+    } catch {
+      return false;
+    }
+  }
+  function consolidationRunModel(explicit) {
+    if (explicit) return explicit;
+    const configured = injectorConfig.consolidationModel;
+    if (sessionModel && configured && !configuredConsolidationUsable) {
+      console.error(
+        `pi-memory: consolidating with this session's model ${sessionModel}; ${configured} is not available to this account`
+      );
+      return sessionModel;
+    }
+    return configured ?? sessionModel ?? DEFAULT_CONSOLIDATION_MODEL;
+  }
   function optedInProject(cwd) {
     if (!process.env[MEMORY_DIR_ENV]?.trim()) return "";
     const marker = join3(dirname4(resolvedDbPath), "auto-learn-project");
@@ -1589,6 +1621,8 @@ function index_default(pi) {
       sessionId = ctx.sessionId ?? ctx.session?.id;
       resolvedDbPath = resolveDbPath(sessionCwd);
       injectorConfig = readSettingsConfig(sessionCwd);
+      sessionModel = modelRef(ctx.model);
+      configuredConsolidationUsable = injectorConfig.consolidationModel ? modelIsUsable(ctx, injectorConfig.consolidationModel) : false;
       scopedLearning = false;
       learningProject = optedInProject(sessionCwd);
       completedProjectTurns = 0;
@@ -1695,7 +1729,12 @@ ${text}` };
     if (!learningProject) return;
     return { skillPaths: listProjectSkills(resolvedDbPath, learningProject).map((s) => s.path) };
   });
+  pi.on("model_select", (event) => {
+    sessionModel = modelRef(event.model) || sessionModel;
+  });
   pi.on("agent_end", async (event, ctx) => {
+    const currentModel = modelRef(ctx.model);
+    if (currentModel) sessionModel = currentModel;
     if (learningProject) {
       if (!store || injectorConfig.consolidation === false || !ctx.model) return;
       const assistant = [...event.messages].reverse().find((msg) => msg.role === "assistant");
@@ -1818,7 +1857,7 @@ ${prompt}`;
         "--no-tools",
         "--no-session",
         "--model",
-        model ?? injectorConfig.consolidationModel ?? DEFAULT_CONSOLIDATION_MODEL
+        consolidationRunModel(model)
       ], {
         timeout: EXEC_TIMEOUT_MS,
         cwd: sessionCwd
@@ -1849,11 +1888,14 @@ ${prompt}`;
           const appliedSkill = sensitive.test(JSON.stringify(skill) ?? "") ? void 0 : applyProjectSkill(resolvedDbPath, project, skill);
           if (appliedSkill) console.error(`pi-memory: project skill ${appliedSkill.action}: ${appliedSkill.name}`);
         }
-      } else if (project) {
-        console.error(`pi-memory: project learning runner exited with code ${result.code}`);
+      } else {
+        const detail = (result.stderr ?? "").trim().split("\n")[0]?.slice(0, 200) ?? "";
+        console.error(
+          `pi-memory: consolidation runner exited with code ${result.code}` + (project ? ` (project ${project})` : "") + (detail ? `: ${detail}` : "")
+        );
       }
     } catch {
-      if (project) console.error("pi-memory: could not complete project learning");
+      console.error(project ? "pi-memory: could not complete project learning" : "pi-memory: consolidation failed");
     } finally {
       if (backstopHandle) clearTimeout(backstopHandle);
     }

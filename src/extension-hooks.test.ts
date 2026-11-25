@@ -22,7 +22,11 @@ type Api = Parameters<typeof piMemory>[0];
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Tool = { execute: (...args: unknown[]) => Promise<{ content: { text: string }[] }> };
 
-function createHarness(memorySettings: Record<string, unknown>, finish?: () => unknown) {
+function createHarness(
+  memorySettings: Record<string, unknown>,
+  finish?: () => unknown,
+  execResult?: { code: number; stdout?: string; stderr?: string },
+) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memory-hooks-"));
   fs.mkdirSync(path.join(project, ".pi"), { recursive: true });
   fs.writeFileSync(
@@ -43,7 +47,7 @@ function createHarness(memorySettings: Record<string, unknown>, finish?: () => u
     sendMessage: (m: { customType?: string; content?: string }) => void sent.push(m),
     exec: async (...args: unknown[]) => {
       execCalls.push(args);
-      return { code: 0, stdout: JSON.stringify(finish?.() ?? { semantic: [], lessons: [] }) };
+      return execResult ?? { code: 0, stdout: JSON.stringify(finish?.() ?? { semantic: [], lessons: [] }) };
     },
   };
   piMemory(pi as unknown as Api);
@@ -51,6 +55,12 @@ function createHarness(memorySettings: Record<string, unknown>, finish?: () => u
   const ctx = {
     cwd: project,
     model: { provider: "fixture", id: "approved" },
+    // Access-check stub: the session model is callable, the configured
+    // consolidation model is not unless a test says otherwise.
+    modelRegistry: {
+      find: (provider: string, id: string) => ({ provider, id }),
+      hasConfiguredAuth: (_model: unknown) => false,
+    },
     hasUI: true,
     ui: {
       setStatus: (_key: string, value: string) => void statuses.push(value),
@@ -300,28 +310,119 @@ describe("per-turn injection through the hooks", () => {
 });
 
 describe("consolidation status", () => {
+  const threeTurns = {
+    messages: ["one", "two", "three"].flatMap((n) => [
+      { role: "user", content: `remember preference ${n}` },
+      { role: "assistant", content: "ok" },
+    ]),
+  };
+
   it("session_before_switch consolidates and always clears the status", async () => {
     const h = createHarness({ consolidationModel: "test/model" });
     try {
       await h.handlers.get("session_start")!({}, h.ctx);
-      await h.handlers.get("agent_end")!(
-        {
-          messages: ["one", "two", "three"].flatMap((n) => [
-            { role: "user", content: `remember preference ${n}` },
-            { role: "assistant", content: "ok" },
-          ]),
-        },
-        h.ctx,
-      );
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
       await h.handlers.get("session_before_switch")!({}, h.ctx);
       assert.deepEqual(h.statuses.slice(-2), ["🧠 Consolidating memory...", ""]);
       assert.equal(h.execCalls.length, 1);
-      assert.ok((h.execCalls[0]![1] as string[]).includes("test/model"));
 
       // Queue was reset, so shutdown has nothing left to consolidate.
       await h.handlers.get("session_shutdown")!({}, h.ctx);
       assert.equal(h.execCalls.length, 1);
     } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("uses the session model when the configured model is not available to this account", async () => {
+    // pi-web-ui renders the operator's consolidation model into every account,
+    // but a sub-account may not have that provider. Extraction must still run.
+    const h = createHarness({ consolidationModel: "operator-only/model" });
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.equal(h.execCalls.length, 1);
+      assert.ok((h.execCalls[0]![1] as string[]).includes("fixture/approved"));
+      assert.ok(!(h.execCalls[0]![1] as string[]).includes("operator-only/model"));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("keeps the configured model when the account can actually call it", async () => {
+    const h = createHarness({ consolidationModel: "test/model" });
+    h.ctx.modelRegistry.hasConfiguredAuth = () => true;
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.ok((h.execCalls[0]![1] as string[]).includes("test/model"));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("uses the configured model when the session has not reported one", async () => {
+    const h = createHarness({ consolidationModel: "test/model" });
+    (h.ctx as { model?: unknown }).model = undefined;
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.ok((h.execCalls[0]![1] as string[]).includes("test/model"));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("ignores pi's unknown/unknown model placeholder", async () => {
+    const h = createHarness({ consolidationModel: "test/model" });
+    (h.ctx as { model?: unknown }).model = { provider: "unknown", id: "unknown" };
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.ok((h.execCalls[0]![1] as string[]).includes("test/model"));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("tracks a model switch and consolidates with the latest model", async () => {
+    const h = createHarness({ consolidationModel: "operator-only/model" });
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
+      // Switching after the last turn must still affect the shutdown run.
+      h.ctx.model = { provider: "fixture2", id: "switched" };
+      h.handlers.get("model_select")!({ type: "model_select", model: h.ctx.model }, h.ctx);
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.ok((h.execCalls[0]![1] as string[]).includes("fixture2/switched"));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("logs the runner failure instead of swallowing it", async () => {
+    const h = createHarness({}, undefined, {
+      code: 1,
+      stdout: "",
+      stderr: "No API key found for deepseek.\n",
+    });
+    const logged: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+    try {
+      await h.handlers.get("session_start")!({}, h.ctx);
+      await h.handlers.get("agent_end")!(threeTurns, h.ctx);
+      await h.handlers.get("session_before_switch")!({}, h.ctx);
+      assert.ok(
+        logged.some((line) => line.includes("consolidation runner exited with code 1") && line.includes("No API key found")),
+        `expected a failure log, got ${JSON.stringify(logged)}`,
+      );
+    } finally {
+      console.error = original;
       await h.cleanup();
     }
   });
