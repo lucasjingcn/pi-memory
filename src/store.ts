@@ -11,6 +11,7 @@
 import { createRequire } from "node:module";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { cosine, fromBlob } from "./vector.js";
 
 // node:module / createRequire is available in both Node and Bun.
@@ -68,20 +69,54 @@ export interface MemoryEvent {
 
 // ─── Store ───────────────────────────────────────────────────────────
 
+const BUSY_TIMEOUT_MS = 5000;
+const SQLITE_BUSY = 5;
+
+function isSqliteBusy(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { code, errcode } = error as Error & { code?: string; errcode?: number };
+  // Node exposes the numeric result. Bun exposes its symbolic name.
+  return (code === "ERR_SQLITE_ERROR" && typeof errcode === "number" && (errcode & 0xff) === SQLITE_BUSY)
+    || code === "SQLITE_BUSY" || code?.startsWith("SQLITE_BUSY_") === true;
+}
+
 export class MemoryStore {
   private db: InstanceType<typeof DatabaseSync>;
   private writeLock: Promise<void> = Promise.resolve();
   private hasFTS5: boolean = false;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, startupBusyTimeoutMs = BUSY_TIMEOUT_MS) {
     const dir = dirname(dbPath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 
     this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL");
-    this.db.exec("PRAGMA busy_timeout = 5000");
-    this.db.exec("PRAGMA foreign_keys = ON");
-    this.migrate();
+    try {
+      this.db.exec(`PRAGMA busy_timeout = ${startupBusyTimeoutMs}`);
+      this.db.exec("PRAGMA journal_mode = WAL");
+      this.db.exec("PRAGMA foreign_keys = ON");
+      this.withLock(() => this.migrate());
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  static async open(dbPath: string): Promise<MemoryStore> {
+    const deadline = performance.now() + BUSY_TIMEOUT_MS;
+    let backoffMs = 25;
+    while (true) {
+      try {
+        // SQLite can bypass its busy handler. Retry the complete open without
+        // blocking pi's event loop or carrying locks across attempts.
+        return new MemoryStore(dbPath, 0);
+      } catch (error) {
+        const remainingMs = deadline - performance.now();
+        if (!isSqliteBusy(error) || remainingMs <= 0) throw error;
+        await delay(Math.min(backoffMs, remainingMs));
+        backoffMs = Math.min(backoffMs * 2, 200);
+      }
+    }
   }
 
   private migrate(): void {
@@ -115,23 +150,16 @@ export class MemoryStore {
       );
     `);
 
-    // Migration: add last_accessed column if missing
-    try {
-      this.db.exec(`ALTER TABLE semantic ADD COLUMN last_accessed TEXT`);
-    } catch {
-      // Column already exists — ignore
+    const semanticColumns = this.db.prepare("PRAGMA table_info(semantic)").all() as { name: string }[];
+    if (!semanticColumns.some(({ name }) => name === "last_accessed")) {
+      this.db.exec("ALTER TABLE semantic ADD COLUMN last_accessed TEXT");
     }
-    // Migration: add project column to lessons if missing
-    try {
-      this.db.exec(`ALTER TABLE lessons ADD COLUMN project TEXT`);
-    } catch {
-      // Column already exists — ignore
+    if (!semanticColumns.some(({ name }) => name === "embedding")) {
+      this.db.exec("ALTER TABLE semantic ADD COLUMN embedding BLOB");
     }
-    // Migration: add embedding column for semantic vector search
-    try {
-      this.db.exec(`ALTER TABLE semantic ADD COLUMN embedding BLOB`);
-    } catch {
-      // Column already exists — ignore
+    const lessonColumns = this.db.prepare("PRAGMA table_info(lessons)").all() as { name: string }[];
+    if (!lessonColumns.some(({ name }) => name === "project")) {
+      this.db.exec("ALTER TABLE lessons ADD COLUMN project TEXT");
     }
 
     // FTS5 virtual tables for semantic + lesson search (optional — node:sqlite may lack FTS5)
@@ -170,9 +198,10 @@ export class MemoryStore {
       this.db.exec(`INSERT INTO semantic_fts(semantic_fts) VALUES('rebuild')`);
       this.db.exec(`INSERT INTO lessons_fts(lessons_fts) VALUES('rebuild')`);
       this.hasFTS5 = true;
-    } catch {
-      // FTS5 not available (node:sqlite compiled without SQLITE_ENABLE_FTS5).
-      // Search will use substring fallback — fine for typical memory store sizes.
+    } catch (error) {
+      // Only downgrade when SQLite was compiled without FTS5. A real
+      // initialization error must roll back the migration and reach the caller.
+      if (!(error instanceof Error) || error.message !== "no such module: fts5") throw error;
       this.hasFTS5 = false;
     }
   }

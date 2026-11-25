@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 
 // pi-memory reads ~/.pi/agent/settings.json; point HOME at an empty dir so a
 // developer's real config (e.g. a live embedding provider) cannot leak in.
@@ -84,6 +86,33 @@ async function withoutEnv<T>(name: string, fn: () => Promise<T>): Promise<T> {
     if (saved !== undefined) process.env[name] = saved;
   }
 }
+
+describe("memory startup under contention", () => {
+  it("opens an existing WAL database after another connection releases its lock", async () => {
+    await withoutEnv("PI_MEMORY_LOCAL_PATH", async () => {
+      const h = createHarness({});
+      const dir = path.join(h.ctx.cwd, "memory");
+      fs.mkdirSync(dir);
+      const holder = new DatabaseSync(path.join(dir, "memory.db"));
+      try {
+        holder.exec("PRAGMA journal_mode = WAL; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE lock_fixture (id)");
+        await Promise.all([
+          h.handlers.get("session_start")!({}, h.ctx),
+          delay(150).then(() => {
+            holder.exec("COMMIT");
+            holder.close();
+          }),
+        ]);
+        assert.deepEqual(h.notifications, []);
+        assert.match(await h.call("memory_remember", { type: "fact", key: "fixture.startup", value: "contention resolved" }), /fixture\.startup/);
+        assert.match(await h.call("memory_search", { query: "contention resolved" }), /fixture\.startup/);
+      } finally {
+        if (holder.isOpen) holder.close();
+        await h.cleanup();
+      }
+    });
+  });
+});
 
 describe("account-scoped automatic project learning", () => {
   it("recalls SGLNEW from a task tree, writes fresh project memory, and creates and updates a private skill", async () => {

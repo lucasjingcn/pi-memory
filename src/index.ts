@@ -483,7 +483,7 @@ export default function (pi: ExtensionAPI) {
       learningProject = optedInProject(sessionCwd);
       completedProjectTurns = 0;
 
-      store = new MemoryStore(resolvedDbPath);
+      store = await MemoryStore.open(resolvedDbPath);
 
       // Embedder is per-session; a new session may have different settings.
       embedder = null;

@@ -120,6 +120,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { mkdirSync as mkdirSync2, existsSync } from "node:fs";
 import { dirname as dirname2 } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 // src/vector.ts
 function cosine(a, b) {
@@ -150,18 +151,45 @@ function fromBlob(b) {
 var _require = createRequire(import.meta.url);
 var isBun = typeof globalThis.Bun !== "undefined";
 var DatabaseSync = isBun ? _require("bun:sqlite").Database : _require("node:sqlite").DatabaseSync;
-var MemoryStore = class {
+var BUSY_TIMEOUT_MS = 5e3;
+var SQLITE_BUSY = 5;
+function isSqliteBusy(error) {
+  if (!(error instanceof Error)) return false;
+  const { code, errcode } = error;
+  return code === "ERR_SQLITE_ERROR" && typeof errcode === "number" && (errcode & 255) === SQLITE_BUSY || code === "SQLITE_BUSY" || code?.startsWith("SQLITE_BUSY_") === true;
+}
+var MemoryStore = class _MemoryStore {
   db;
   writeLock = Promise.resolve();
   hasFTS5 = false;
-  constructor(dbPath) {
+  constructor(dbPath, startupBusyTimeoutMs = BUSY_TIMEOUT_MS) {
     const dir = dirname2(dbPath);
     if (!existsSync(dir)) mkdirSync2(dir, { recursive: true });
     this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL");
-    this.db.exec("PRAGMA busy_timeout = 5000");
-    this.db.exec("PRAGMA foreign_keys = ON");
-    this.migrate();
+    try {
+      this.db.exec(`PRAGMA busy_timeout = ${startupBusyTimeoutMs}`);
+      this.db.exec("PRAGMA journal_mode = WAL");
+      this.db.exec("PRAGMA foreign_keys = ON");
+      this.withLock(() => this.migrate());
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+  static async open(dbPath) {
+    const deadline = performance.now() + BUSY_TIMEOUT_MS;
+    let backoffMs = 25;
+    while (true) {
+      try {
+        return new _MemoryStore(dbPath, 0);
+      } catch (error) {
+        const remainingMs = deadline - performance.now();
+        if (!isSqliteBusy(error) || remainingMs <= 0) throw error;
+        await delay(Math.min(backoffMs, remainingMs));
+        backoffMs = Math.min(backoffMs * 2, 200);
+      }
+    }
   }
   migrate() {
     this.db.exec(`
@@ -193,17 +221,16 @@ var MemoryStore = class {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
-    try {
-      this.db.exec(`ALTER TABLE semantic ADD COLUMN last_accessed TEXT`);
-    } catch {
+    const semanticColumns = this.db.prepare("PRAGMA table_info(semantic)").all();
+    if (!semanticColumns.some(({ name }) => name === "last_accessed")) {
+      this.db.exec("ALTER TABLE semantic ADD COLUMN last_accessed TEXT");
     }
-    try {
-      this.db.exec(`ALTER TABLE lessons ADD COLUMN project TEXT`);
-    } catch {
+    if (!semanticColumns.some(({ name }) => name === "embedding")) {
+      this.db.exec("ALTER TABLE semantic ADD COLUMN embedding BLOB");
     }
-    try {
-      this.db.exec(`ALTER TABLE semantic ADD COLUMN embedding BLOB`);
-    } catch {
+    const lessonColumns = this.db.prepare("PRAGMA table_info(lessons)").all();
+    if (!lessonColumns.some(({ name }) => name === "project")) {
+      this.db.exec("ALTER TABLE lessons ADD COLUMN project TEXT");
     }
     try {
       this.db.exec(`
@@ -237,7 +264,8 @@ var MemoryStore = class {
       this.db.exec(`INSERT INTO semantic_fts(semantic_fts) VALUES('rebuild')`);
       this.db.exec(`INSERT INTO lessons_fts(lessons_fts) VALUES('rebuild')`);
       this.hasFTS5 = true;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "no such module: fts5") throw error;
       this.hasFTS5 = false;
     }
   }
@@ -1564,7 +1592,7 @@ function index_default(pi) {
       scopedLearning = false;
       learningProject = optedInProject(sessionCwd);
       completedProjectTurns = 0;
-      store = new MemoryStore(resolvedDbPath);
+      store = await MemoryStore.open(resolvedDbPath);
       embedder = null;
       embedFailure = null;
       notifiedReasons = /* @__PURE__ */ new Set();
