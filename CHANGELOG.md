@@ -34,6 +34,42 @@ All notable changes to `@samfp/pi-memory`. Versions follow [semver](https://semv
   stderr line (`pi-memory: consolidation runner exited with code N: ...`)
   rather than being swallowed.
 
+## [1.7.0] - 2026-12-10
+
+### Added
+
+- `injectionMode: "off"` adds no memory to the context, per turn or at
+  `session_start` (it overrides the `perTurnInjection: false` dump). Memory is
+  still consolidated and searchable through the tools.
+
+### Changed
+
+- **Per-turn memory is now a stored, hidden session message**
+  (`injectionMode: "message"`, customType `pi-memory-recall`). The 1.6
+  `context-hook` default spliced the block in front of the latest user message
+  on every request and never stored it, so each new turn rewrote earlier
+  history. That missed the prompt cache from the system prompt onward on every
+  turn, and on Claude Fable 5.2 (and other models with preserved thinking)
+  Bedrock dropped earlier reasoning blocks. History is now append-only.
+- Each recall message holds only memory the active context does not already
+  carry (tracked in the message `details`). A fact comes back when its value
+  changes or when compaction removes the message that carried it. Entries cut
+  by the 8KB cap are not counted as recalled.
+- Runs started by an extension message, with no user prompt, add no memory.
+  They previously got the full fallback dump.
+- `injectionMode: "context-hook"` is no longer a mode; the value is read as
+  the default.
+
+## [1.6.1] - 2026-10-09
+
+### Fixed
+
+- **A failing `credential_process` is no longer reported as a missing profile.**
+  When a Bedrock profile exists but its `credential_process` exits non-zero
+  (typically an expired login session behind it), the startup warning now says
+  the process failed and quotes its last stderr line, instead of "no AWS
+  credentials were found" with an `aws sso login` hint that did not apply.
+
 ## [1.6.0] - 2026-09-24
 
 First npm release since 1.5.0. The 1.5.0 tarball on npm was built before the
