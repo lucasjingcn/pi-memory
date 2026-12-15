@@ -2,9 +2,10 @@
  * Tests for resolveDbPath — project-local DB resolution.
  *
  * Resolution order:
- *   1. "pi-memory".localPath from {cwd}/.pi/settings.json → {localPath}/memory.db
- *   2. "pi-total-recall".localPath cascade → {localPath}/memory/memory.db
- *   3. Global default: ~/.pi/memory/memory.db
+ *   1. PI_MEMORY_LOCAL_PATH env → {env}/memory.db (per-account host override)
+ *   2. "pi-memory".localPath from {cwd}/.pi/settings.json → {localPath}/memory.db
+ *   3. "pi-total-recall".localPath cascade → {localPath}/memory/memory.db
+ *   4. Global default: ~/.pi/memory/memory.db
  */
 import { describe, it, before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
@@ -13,7 +14,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { homedir } from "node:os";
 
-import { resolveDbPath } from "./index.js";
+import { resolveDbPath, MEMORY_DIR_ENV } from "./index.js";
 
 const DEFAULT_DB_PATH = path.join(homedir(), ".pi", "memory", "memory.db");
 
@@ -132,6 +133,37 @@ describe("resolveDbPath", () => {
       memory: { lessonInjection: "selective" }, // this is a config key, not a path
     });
     assert.equal(resolveDbPath(tmpProject), DEFAULT_DB_PATH);
+  });
+
+  it("PI_MEMORY_LOCAL_PATH wins over project settings", () => {
+    writeProjectSettings({ "pi-memory": { localPath: tmpLocal } });
+    process.env[MEMORY_DIR_ENV] = tmpCascade;
+    try {
+      assert.equal(resolveDbPath(tmpProject), path.resolve(tmpCascade, "memory.db"));
+    } finally {
+      delete process.env[MEMORY_DIR_ENV];
+    }
+  });
+
+  it("PI_MEMORY_LOCAL_PATH also covers cwds without any settings file", () => {
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "mem-bare-"));
+    process.env[MEMORY_DIR_ENV] = tmpCascade;
+    try {
+      assert.equal(resolveDbPath(bare), path.resolve(tmpCascade, "memory.db"));
+    } finally {
+      delete process.env[MEMORY_DIR_ENV];
+      fs.rmSync(bare, { recursive: true, force: true });
+    }
+  });
+
+  it("blank PI_MEMORY_LOCAL_PATH falls through to settings", () => {
+    writeProjectSettings({ "pi-memory": { localPath: tmpLocal } });
+    process.env[MEMORY_DIR_ENV] = "   ";
+    try {
+      assert.equal(resolveDbPath(tmpProject), path.join(tmpLocal, "memory.db"));
+    } finally {
+      delete process.env[MEMORY_DIR_ENV];
+    }
   });
 
   it("doesn't leak: different cwd reads different settings", () => {

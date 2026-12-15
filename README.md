@@ -77,26 +77,41 @@ At session end, if there were ≥3 user messages, the extension sends the conver
 
 Only facts with confidence ≥ 0.8 are stored. Lessons are deduplicated using exact match and Jaccard similarity (≥ 0.7 threshold).
 
+### Account-scoped project learning
+
+A multi-account host can opt an account in by writing a single project slug to `auto-learn-project` beside its `memory.db` (with `PI_MEMORY_LOCAL_PATH` set). This enables consolidation in that project after three completed turns or a completed turn with five tool results. Each run uses the active session model for one additional request and can save project facts, lessons, and one verified workflow. Existing generated skills can be updated and are discovered when starting or reloading a project session.
+
+Generated skills live in `skills/<project>/<name>/SKILL.md` beside the account database. Each account keeps its own generated skills. Changes to shared repository skills still follow that repository's delivery process.
+
+### Automatic project skills (no marker required)
+
+An account-scoped store (`PI_MEMORY_LOCAL_PATH` is set — pi-web-ui does this for every account) captures at most one skill per ordinary session-end consolidation for the session's Git repository. No `auto-learn-project` marker is needed: creating an account is enough. The model is only asked for a tested, reusable multi-step workflow; an existing skill with the same name or description is updated in place and its `pi-memory-version` increments. The skill becomes available at the next session start or `/reload`.
+
+A shared store (no `PI_MEMORY_LOCAL_PATH`, such as terminal pi) stays opt-in through the marker. The marker adds continuous project learning every three completed turns; sessions that run outside the marked project still get the ordinary session-end consolidation instead of being skipped.
+
 ### Injection
 
-By default (since 1.5.0), memory is retrieved **per turn** against the current prompt and injected through pi's `context` hook (`injectionMode: "context-hook"`):
+By default, memory is retrieved **per turn** against the current prompt and added to the session as one hidden message (customType `pi-memory-recall`, `injectionMode: "message"`):
 
-- The block is inserted as an ephemeral message immediately **before** the latest user message, on every LLM call in the turn (including tool-call continuations), so the user's question stays the last user-role turn.
-- The system prompt is never modified, so its prefix cache always hits. A change in retrieved memory only misses the cache from the injection point forward.
-- The injected block is not persisted to session history and is not fed back into consolidation.
+- The message is stored in session history right after the user's prompt, like any other extension message. Earlier turns are never rewritten, so the prompt cache keeps hitting and providers that preserve reasoning (Claude Fable 5.2 and other adaptive-thinking models) keep it.
+- Each message carries only memory the active context does not already hold. A fact is recalled again when its value changes, or after compaction drops the message that carried it.
+- Runs started by an extension message (no user prompt) add nothing.
+
+Before 1.7.0 the default was `context-hook`, which spliced the block in front of the latest user message on every request without storing it. Each new turn then changed earlier history, which broke the prompt cache and made Bedrock drop earlier reasoning. The setting value `"context-hook"` is now read as the default.
 
 Retrieval is FTS5 keyword search by default; vector matching is available as an opt-in — see [Semantic search](#semantic-search).
 
 | Setting | Behavior |
 |---------|----------|
-| *(default)* | Per-turn retrieval, `context-hook` injection |
+| *(default)* | Per-turn retrieval, stored as a hidden `pi-memory-recall` message |
 | `"injectionMode": "system-prompt"` | Per-turn retrieval appended to the system prompt (legacy 1.4.x). A topic shift invalidates the prefix cache from the system prompt onward. |
 | `"perTurnInjection": false` | No per-turn retrieval. One hidden `<memory>` message (customType `pi-memory-context`) is injected once at `session_start` with a fallback dump of preferences, cwd project context, tool preferences, lessons and identity, capped at 8KB. |
+| `"injectionMode": "off"` | Nothing is added to the context, per turn or at `session_start`. Memory is still consolidated and stays reachable through `memory_search`, `memory_lessons` and the other tools, so the model decides when to look. Lessons are not injected either. |
 
 ```json
 {
   "memory": {
-    "injectionMode": "context-hook"
+    "injectionMode": "message"
   }
 }
 ```
@@ -131,12 +146,29 @@ The result is capped at 15 most relevant lessons instead of all of them.
 {
   "memory": {
     "lessonInjection": "selective",
-    "consolidationModel": "openai/gpt-4.1-mini"
+    "consolidationModel": "openai/gpt-4.1-mini",
+    "consolidation": true
   }
 }
 ```
 
-Set this in `~/.pi/agent/settings.json` for a user-wide default, or in `{project}/.pi/settings.json` (either under `memory` or `pi-memory`) to override per project. Examples: `openai/gpt-4.1-mini`, `ollama/qwen3:8b`, `anthropic/claude-haiku-4-5-20251001`. If the model string is invalid the consolidation sub-process fails silently and the session's memory is simply not consolidated — no data is lost from previous sessions.
+Set this in `~/.pi/agent/settings.json` for a user-wide default, or in `{project}/.pi/settings.json` (either under `memory` or `pi-memory`) to override per project. Examples: `openai/gpt-4.1-mini`, `ollama/qwen3:8b`, `anthropic/claude-haiku-4-5-20251001`.
+
+Multi-account hosts (such as pi-web-ui) render one settings file for every account, so the configured model may not be callable by an account that has no credentials for that provider. Before consolidating, pi-memory asks the session's model registry whether the configured model is available; when it is not, consolidation falls back to the model the session is already using. A failed consolidation run is now logged (`pi-memory: consolidation runner exited with code N`) instead of failing silently; the session's memory is simply not consolidated, and nothing already stored is lost.
+
+Set `"consolidation": false` to skip automatic session-end extraction entirely (for example on metered providers); `memory_remember` and the manual `/memory-consolidate` command keep working.
+
+**Where the database lives** — resolution order:
+
+1. `PI_MEMORY_LOCAL_PATH` environment variable (directory; highest priority)
+2. `"pi-memory".localPath` in `{cwd}/.pi/settings.json`
+3. `"pi-total-recall".localPath` cascade → `{dir}/memory/memory.db`
+4. Default `~/.pi/memory/memory.db`
+
+The env override exists for hosts that run several accounts under one OS user
+(pi-web-ui): `{cwd}/.pi/settings.json` can only name one library per directory,
+so two accounts sharing a repository would otherwise share memory. Set
+`PI_MEMORY_LOCAL_PATH` per spawned process to give each account its own store.
 
 ## Semantic search
 
